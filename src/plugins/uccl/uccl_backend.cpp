@@ -707,17 +707,24 @@ nixlUcclEngine::checkXfer(nixlBackendReqH *handle) const {
         return NIXL_ERR_BACKEND;
     }
 
-    bool is_done = uccl_engine_xfer_status(conn, uccl_handle->transfer_id);
+    // 1 = done, 0 = in progress, -1 = completed with a transport error.
+    int xfer_rc = uccl_engine_xfer_status(conn, uccl_handle->transfer_id);
+    if (xfer_rc < 0) {
+        NIXL_ERROR << "UCCL transfer failed with a transport error; notif: "
+                   << uccl_handle->notif_msg;
+        return NIXL_ERR_BACKEND;
+    }
+    bool is_done = (xfer_rc > 0);
     if (is_done) {
         nixlSerDes ser_des;
         ser_des.addStr("msg", uccl_handle->notif_msg);
 
-        // Notifications are variable-length; no backend-side size cap.
-        notify_msg_v_t notify_msg;
+        // Notifications are variable-length end to end; no size cap.
+        notify_msg_t notify_msg{};
         notify_msg.name = local_agent_name_;
         notify_msg.msg = ser_des.exportStr();
 
-        int result = uccl_engine_send_notif_v(conn, &notify_msg);
+        int result = uccl_engine_send_notif(conn, &notify_msg);
         if (result < 0) {
             NIXL_ERROR << "Failed to send notify message";
             return NIXL_ERR_BACKEND;
@@ -747,7 +754,7 @@ nixl_status_t
 nixlUcclEngine::getNotifs(notif_list_t &notif_list) {
     if (notif_list.size() != 0) return NIXL_ERR_INVALID_PARAM;
 
-    std::vector<notify_msg_v_t> notify_msgs = uccl_engine_get_notifs_v();
+    std::vector<notify_msg_t> notify_msgs = uccl_engine_get_notifs();
     for (auto &notify_msg : notify_msgs) {
         nixlSerDes ser_des;
         nixl_status_t ret = ser_des.importStr(notify_msg.msg);
@@ -755,7 +762,8 @@ nixlUcclEngine::getNotifs(notif_list_t &notif_list) {
             NIXL_ERROR << "Failed to deserialize notification message";
             continue;
         }
-        notif_list.push_back(std::make_pair(notify_msg.name, ser_des.getStr("msg")));
+        notif_list.push_back(
+            std::make_pair(notify_msg.name, ser_des.getStr("msg")));
     }
 
     return NIXL_SUCCESS;
@@ -779,12 +787,12 @@ nixlUcclEngine::genNotif(const std::string &remote_agent, const std::string &msg
     nixlSerDes ser_des;
     ser_des.addStr("msg", msg);
 
-    // Notifications are variable-length; no backend-side size cap.
-    notify_msg_v_t notify_msg;
+    // Notifications are variable-length end to end; no size cap.
+    notify_msg_t notify_msg{};
     notify_msg.name = local_agent_name_;
     notify_msg.msg = ser_des.exportStr();
 
-    int result = uccl_engine_send_notif_v(conn, &notify_msg);
+    int result = uccl_engine_send_notif(conn, &notify_msg);
     if (result < 0) {
         NIXL_ERROR << "Failed to send notify message";
         return NIXL_ERR_BACKEND;
