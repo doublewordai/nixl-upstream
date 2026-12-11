@@ -132,6 +132,13 @@ public:
         return rails_.size();
     }
 
+    /** True if some discovered devices failed to initialize and were skipped
+     *  (NIXL_LIBFABRIC_ALLOW_PARTIAL_RAILS=1). Topology indices then differ from rail ids. */
+    bool
+    isDegraded() const {
+        return degraded_;
+    }
+
     /** Round-robin index of a descriptor into a selection array of `count` entries.
      * batch_write groups NIXL_LIBFABRIC_FI_MORE_BATCH_SIZE consecutive descriptors per entry.
      * The FI_MORE flush precompute and the rail selection must agree, so both call this. */
@@ -391,6 +398,7 @@ private:
     std::vector<std::unique_ptr<nixlLibfabricRail>> rails_;
 
     size_t num_rails_;
+    bool degraded_ = false;
 
     std::unique_ptr<nixlLibfabricTopology> topology;
 

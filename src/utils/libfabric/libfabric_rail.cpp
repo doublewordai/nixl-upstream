@@ -692,6 +692,9 @@ nixlLibfabricRail::nixlLibfabricRail(const std::string &device,
     }
     catch (...) {
         fi_freeinfo(hints);
+        // The destructor does not run for a throwing constructor: release whatever was
+        // opened so a failed rail (e.g. a dead NIC) can be skipped without leaking it.
+        cleanup();
         throw;
     }
     fi_freeinfo(hints);

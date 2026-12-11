@@ -21,6 +21,7 @@
 #include "libfabric/libfabric_topology.h"
 #include "common/nixl_log.h"
 #include "serdes/serdes.h"
+#include <cstdlib>
 #include <sstream>
 #include <algorithm>
 #include <numaif.h>
@@ -251,7 +252,13 @@ nixlLibfabricRailManager::init(const nixl_b_params_t &custom_params) {
 
     // when a provider does not provide PCIe data, there is no need to employ PCIe congestion
     // avoidance mechanisms, which is one major part of what NUMA-aware rail selection policy does
-    if (!topology->hasPcieDevices()) {
+    if (degraded_) {
+        // NUMA-aware selection indexes rails by topology device order, which no longer matches
+        // rail ids once devices were skipped.
+        NIXL_WARN << "Using default (all) rail selection policy for DRAM memory type because "
+                     "some rails failed to initialize";
+        dram_rail_selection_policy_ = std::make_unique<nixlLibfabricAllRailSelectionPolicy>();
+    } else if (!topology->hasPcieDevices()) {
         // either an error occurred or there is no PCIe bus data, in either case we use the
         // default policy
         NIXL_INFO << "Using default (all) rail selection policy for DRAM memory type when "
@@ -332,37 +339,77 @@ nixlLibfabricRailManager::init(const nixl_b_params_t &custom_params) {
 nixl_status_t
 nixlLibfabricRailManager::createRails(const std::vector<std::string> &efa_devices,
                                       const std::string &provider_name) {
-    num_rails_ = efa_devices.size();
-    if (num_rails_ == 0) {
+    if (efa_devices.empty()) {
         NIXL_ERROR << "No network devices discovered; cannot create rails";
         return NIXL_ERR_BACKEND;
     }
-    // Pre-allocate to ensure contiguous memory allocation
-    rails_.reserve(num_rails_);
 
-    // Build EFA device to rail index mapping for O(1) lookup
-    efa_device_to_rail_map.clear();
-    efa_device_to_rail_map.reserve(num_rails_);
-    clearActiveRails();
-
-    try {
-        rails_.clear();
-        rails_.reserve(num_rails_);
-
-        for (size_t i = 0; i < num_rails_; ++i) {
-            rails_.emplace_back(std::make_unique<nixlLibfabricRail>(
-                efa_devices[i], provider_name, static_cast<uint16_t>(i), runtime_));
-
-            // Initialize EFA device mapping
-            efa_device_to_rail_map[efa_devices[i]] = i;
-
-            NIXL_DEBUG << "Created rail " << i << " (device=" << efa_devices[i]
-                       << ", provider=" << provider_name << ")";
+    // NIXL_LIBFABRIC_ALLOW_PARTIAL_RAILS=1: skip devices whose rail fails to initialize (e.g. a
+    // dead NIC that still enumerates) instead of failing the backend, as long as at least
+    // NIXL_LIBFABRIC_MIN_RAILS (default 1) rails come up. Remaining rails get dense ids.
+    const bool allow_partial =
+        LibfabricUtils::envFlagTrue(getenv("NIXL_LIBFABRIC_ALLOW_PARTIAL_RAILS"));
+    size_t min_rails = 1;
+    if (const char *v = getenv("NIXL_LIBFABRIC_MIN_RAILS"); v && *v) {
+        try {
+            min_rails = std::max<size_t>(1, std::stoul(v));
+        }
+        catch (const std::exception &) {
+            NIXL_ERROR << "Invalid NIXL_LIBFABRIC_MIN_RAILS=" << v;
+            return NIXL_ERR_INVALID_PARAM;
         }
     }
-    catch (const std::exception &e) {
-        NIXL_ERROR << "Failed to create rails: " << e.what();
-        return NIXL_ERR_BACKEND;
+
+    rails_.clear();
+    rails_.reserve(efa_devices.size());
+    efa_device_to_rail_map.clear();
+    efa_device_to_rail_map.reserve(efa_devices.size());
+    clearActiveRails();
+    degraded_ = false;
+
+    std::vector<std::string> failed_devices;
+    for (const std::string &device : efa_devices) {
+        const size_t rail_id = rails_.size();
+        try {
+            rails_.emplace_back(std::make_unique<nixlLibfabricRail>(
+                device, provider_name, static_cast<uint16_t>(rail_id), runtime_));
+        }
+        catch (const std::exception &e) {
+            if (!allow_partial) {
+                NIXL_ERROR << "Failed to create rail for device " << device << ": " << e.what()
+                           << " (set NIXL_LIBFABRIC_ALLOW_PARTIAL_RAILS=1 to skip failed devices)";
+                rails_.clear();
+                efa_device_to_rail_map.clear();
+                num_rails_ = 0;
+                return NIXL_ERR_BACKEND;
+            }
+            NIXL_WARN << "Skipping device " << device << ": rail initialization failed: "
+                      << e.what();
+            failed_devices.push_back(device);
+            continue;
+        }
+        efa_device_to_rail_map[device] = rail_id;
+        NIXL_DEBUG << "Created rail " << rail_id << " (device=" << device
+                   << ", provider=" << provider_name << ")";
+    }
+
+    num_rails_ = rails_.size();
+    if (!failed_devices.empty()) {
+        degraded_ = true;
+        std::string failed;
+        for (const auto &d : failed_devices)
+            failed += (failed.empty() ? "" : ",") + d;
+        if (num_rails_ < min_rails) {
+            NIXL_ERROR << "Only " << num_rails_ << " of " << efa_devices.size()
+                       << " rails initialized (failed: " << failed
+                       << "), below NIXL_LIBFABRIC_MIN_RAILS=" << min_rails;
+            rails_.clear();
+            efa_device_to_rail_map.clear();
+            num_rails_ = 0;
+            return NIXL_ERR_BACKEND;
+        }
+        NIXL_WARN << "DEGRADED: running on " << num_rails_ << " of " << efa_devices.size()
+                  << " rails (failed: " << failed << "); expect reduced bandwidth";
     }
     return NIXL_SUCCESS;
 }
@@ -770,6 +817,12 @@ nixlLibfabricRailManager::selectRailsForMemory(void *mem_addr,
             }
         }
 
+        if (device_rails.empty() && degraded_) {
+            NIXL_WARN << "No surviving rail is local to device PCI " << device_pci_bus_id
+                      << "; using all " << rails_.size() << " rails for VRAM memory " << mem_addr;
+            nixlLibfabricAllRailSelectionPolicy::selectAllRails(device_rails, rails_.size());
+        }
+
         if (device_rails.empty()) {
             NIXL_ERROR << "No valid rail mapping found for device PCI " << device_pci_bus_id
                        << " (checked " << device_efa_devices.size() << " EFA devices)";
@@ -787,8 +840,7 @@ nixlLibfabricRailManager::selectRailsForMemory(void *mem_addr,
             NIXL_WARN << "Failed to select rails for DRAM_SEG according to policy, defaulting to "
                          "all rails";
             // default to all rails
-            nixlLibfabricAllRailSelectionPolicy::selectAllRails(selected_rails,
-                                                                topology->getAllDevices().size());
+            nixlLibfabricAllRailSelectionPolicy::selectAllRails(selected_rails, rails_.size());
         } else {
             NIXL_TRACE << "Selected rails " << LibfabricUtils::railIdsToString(selected_rails)
                        << " for registration of memory buffer at " << std::hex << mem_addr;
