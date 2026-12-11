@@ -25,6 +25,7 @@
 #include <cuda_runtime.h>
 #endif
 
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <stack>
@@ -499,6 +500,23 @@ nixlLibfabricRail::nixlLibfabricRail(const std::string &device,
             provider_supports_hmem_ = true;
             NIXL_INFO << "Using provider with FI_HMEM support for rail " << rail_id;
         }
+
+        // RMA write with remote CQ data. cxi rejects fi_writemsg(FI_REMOTE_CQ_DATA) with
+        // -FI_EBADFLAGS before libfabric 2.7 (ofiwg/libfabric cead8246ab), and target-side
+        // events additionally need FI_CXI_ENABLE_WRITEDATA=1 (libfabric >= 2.5).
+        // NIXL_LIBFABRIC_RMA_CQ_DATA=0|1 overrides the detection.
+        rma_cq_data_ = true;
+        if (provider_name == "cxi") {
+            rma_cq_data_ = fi_version() >= FI_VERSION(2, 7) &&
+                LibfabricUtils::envFlagTrue(getenv("FI_CXI_ENABLE_WRITEDATA"));
+        }
+        if (const char *ov = getenv("NIXL_LIBFABRIC_RMA_CQ_DATA"); ov && *ov) {
+            rma_cq_data_ = LibfabricUtils::envFlagTrue(ov);
+        }
+        NIXL_INFO << "Rail " << rail_id << " (" << device_name << ", provider=" << provider_name
+                  << ", libfabric " << FI_MAJOR(fi_version()) << "." << FI_MINOR(fi_version())
+                  << "): RMA write CQ data " << (rma_cq_data_ ? "enabled" : "disabled")
+                  << (rma_cq_data_ ? "" : ", writes use FI_DELIVERY_COMPLETE");
 
         // Create fabric for this rail
         ret = fi_fabric(info->fabric_attr, &fabric, NULL);
@@ -1315,7 +1333,7 @@ nixlLibfabricRail::drainPostQueue() {
                 msg.data = pr.immediate_data;
 
                 const std::lock_guard<std::mutex> ep_lock(ep_mutex_);
-                ret = fi_writemsg(endpoint, &msg, pr.fi_flags | FI_REMOTE_CQ_DATA);
+                ret = fi_writemsg(endpoint, &msg, pr.fi_flags | writeCompletionFlags());
             } else {
                 struct iovec iov{};
                 iov.iov_base = pr.local_addr;
@@ -1416,7 +1434,7 @@ nixlLibfabricRail::postWrite(const void *local_buffer,
         // Libfabric fi_writemsg call (supports FI_MORE flag)
         {
             const std::lock_guard<std::mutex> ep_lock(ep_mutex_);
-            ret = fi_writemsg(endpoint, &msg, fi_flags | FI_REMOTE_CQ_DATA);
+            ret = fi_writemsg(endpoint, &msg, fi_flags | writeCompletionFlags());
         }
 
         if (ret == 0) {

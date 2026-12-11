@@ -24,6 +24,7 @@
 #include <unordered_map>
 #include <cstring>
 #include <cassert>
+#include <cctype>
 
 #include "nixl.h"
 
@@ -290,6 +291,15 @@ getNextSeqId();
 // Reset SEQ_ID counter for new postXfer
 void
 resetSeqId();
+// True for an environment value of 1/y/yes/t/true/on (case-insensitive); false for null.
+inline bool
+envFlagTrue(const char *v) {
+    if (!v) return false;
+    std::string s(v);
+    for (auto &c : s)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s == "1" || s == "y" || s == "yes" || s == "t" || s == "true" || s == "on";
+}
 } // namespace LibfabricUtils
 
 // Utility functions

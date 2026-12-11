@@ -424,6 +424,15 @@ public:
     bool
     isProperlyInitialized() const;
 
+    /** True if fi_writemsg(..., FI_REMOTE_CQ_DATA) is supported on this rail, so the target
+     *  gets a CQ entry per write and a WRITE's notification can be sent right after posting.
+     *  When false, writes request FI_DELIVERY_COMPLETE instead and the notification is sent
+     *  only after every local write completion has been reaped. */
+    bool
+    rmaCqDataSupported() const {
+        return rma_cq_data_;
+    }
+
     // Memory registration methods
     /** Register memory buffer with libfabric */
     nixl_status_t
@@ -611,6 +620,12 @@ private:
 
     // Provider capability flags
     bool provider_supports_hmem_;
+    bool rma_cq_data_ = true;
+
+    uint64_t
+    writeCompletionFlags() const {
+        return rma_cq_data_ ? FI_REMOTE_CQ_DATA : FI_DELIVERY_COMPLETE;
+    }
 
     // System runtime type (CUDA, NEURON, or SYSTEM) this rail was created for
     enum fi_hmem_iface runtime_;

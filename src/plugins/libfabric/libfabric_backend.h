@@ -271,6 +271,14 @@ private:
                   uint16_t notif_xfer_id,
                   uint32_t expected_completions) const;
 
+    // True if writes carry FI_REMOTE_CQ_DATA, so the target can count write arrivals.
+    bool
+    rmaCqDataSupported() const;
+
+    // True if the transfer's notification must wait for all local completions.
+    bool
+    notifAfterLocalCompletion(const nixlLibfabricBackendH *handle) const;
+
     // Private function to fragment notification messages to binary notifications
     void
     fragmentNotificationMessage(const std::string &message,

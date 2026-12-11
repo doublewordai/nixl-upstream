@@ -1596,8 +1596,12 @@ nixlLibfabricEngine::postXfer(const nixl_xfer_op_t &operation,
         backend_handle->adjust_total_submitted_requests(total_submitted);
     }
 
-    // Send notification immediately after successful request submission
-    if (backend_handle->has_notif && backend_handle->operation_ == nixl_xfer_op_t::NIXL_WRITE) {
+    // Send notification immediately after successful request submission. The target holds it
+    // back until it has counted one remote-write CQ entry per request, which needs
+    // FI_REMOTE_CQ_DATA. Without it (cxi before libfabric 2.7) the notification is sent after
+    // local delivery-complete instead, like a READ's (see notifAfterLocalCompletion).
+    if (backend_handle->has_notif && backend_handle->operation_ == nixl_xfer_op_t::NIXL_WRITE &&
+        rmaCqDataSupported()) {
         nixl_status_t notif_status = notifSendPriv(remote_agent,
                                                    backend_handle->binary_notifs,
                                                    backend_handle->total_notif_msg_len,
@@ -1622,7 +1626,12 @@ nixlLibfabricEngine::postXfer(const nixl_xfer_op_t &operation,
 
     // For very small transfers we can check for local completions immediately.
     if (backend_handle->is_completed()) {
-        if (backend_handle->has_notif && backend_handle->operation_ == nixl_xfer_op_t::NIXL_READ) {
+        nixl_status_t err = backend_handle->get_error_status();
+        if (err != NIXL_SUCCESS) {
+            NIXL_ERROR << "Transfer completed with CQ error";
+            return err;
+        }
+        if (backend_handle->has_notif && notifAfterLocalCompletion(backend_handle)) {
             nixl_status_t notif_status = notifSendPriv(remote_agent,
                                                        backend_handle->binary_notifs,
                                                        backend_handle->total_notif_msg_len,
@@ -1637,6 +1646,19 @@ nixlLibfabricEngine::postXfer(const nixl_xfer_op_t &operation,
     }
 
     return NIXL_IN_PROG;
+}
+
+bool
+nixlLibfabricEngine::rmaCqDataSupported() const {
+    // All rails share one provider; rail 0 is also the notification rail.
+    return rail_manager_.getNumRails() > 0 && rail_manager_.getRail(0).rmaCqDataSupported();
+}
+
+bool
+nixlLibfabricEngine::notifAfterLocalCompletion(const nixlLibfabricBackendH *handle) const {
+    // Same-agent transfers are memcpy'd and fully done by now; any notification order works.
+    return handle->operation_ == nixl_xfer_op_t::NIXL_READ ||
+        (handle->operation_ == nixl_xfer_op_t::NIXL_WRITE && !rmaCqDataSupported());
 }
 
 nixl_status_t
@@ -1661,7 +1683,7 @@ nixlLibfabricEngine::checkXfer(nixlBackendReqH *handle) const {
         }
 
         NIXL_DEBUG << "Data transfer completed successfully";
-        if (backend_handle->has_notif && backend_handle->operation_ == nixl_xfer_op_t::NIXL_READ) {
+        if (backend_handle->has_notif && notifAfterLocalCompletion(backend_handle)) {
             nixl_status_t notif_status = notifSendPriv(backend_handle->remote_agent_,
                                                        backend_handle->binary_notifs,
                                                        backend_handle->total_notif_msg_len,
