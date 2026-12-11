@@ -549,8 +549,14 @@ nixlLibfabricRailManager::prepareAndSubmitTransfer(
         // Striping: distribute across multiple rails (no FI_MORE for striped transfers)
         uint64_t fi_flags = 0;
         size_t num_rails = selected_rails.size();
+        // Keep chunk boundaries page-aligned (relative to the descriptor start); the last
+        // chunk takes the rest. With a rail count that does not divide the size (e.g. 3 rails
+        // after a NIC was skipped), unaligned chunks run several times slower on cxi.
         size_t chunk_size = transfer_size / num_rails;
-        size_t remainder = transfer_size % num_rails;
+        if (chunk_size >= NIXL_LIBFABRIC_STRIPE_ALIGN) {
+            chunk_size -= chunk_size % NIXL_LIBFABRIC_STRIPE_ALIGN;
+        }
+        size_t remainder = transfer_size - chunk_size * num_rails;
         for (size_t i = 0; i < num_rails; ++i) {
             const size_t rail_id = selected_rails[i];
             const size_t remote_ep_id =
